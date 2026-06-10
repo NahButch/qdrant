@@ -5,6 +5,10 @@
 //!
 //! Algorithm (per segment):
 //!
+//! When the request carries a filter, it is materialized once into a
+//! [`BitmapFilterContext`] shared by both phases, so every per-point filter
+//! check below is a bitmap probe instead of a full condition evaluation.
+//!
 //! 1. **Iterative novelty sampling.** Stream point IDs in random order
 //!    (filtered if a filter is given), look up each point's payload values
 //!    via the facet index, and collect distinct values into a candidate set.
@@ -13,11 +17,11 @@
 //!    samples failed to contribute a new value (the long tail is too thin
 //!    to make progress).
 //!
-//! 2. **Exact-count post-pass.** For each candidate value, compose the
-//!    user filter with `field == value` and count matching points via the
-//!    payload index. This yields the same counts the full-scan path would
-//!    produce — sampling only affects which values appear in the result,
-//!    not the counts attached to those values.
+//! 2. **Exact-count post-pass.** For each candidate value, iterate the
+//!    posting list of `field == value` via the payload index and count the
+//!    points passing the filter probe. This yields the same counts the
+//!    full-scan path would produce — sampling only affects which values
+//!    appear in the result, not the counts attached to those values.
 //!
 //! The Monte-Carlo simulation in `facet-sampling-mc` (see thread context for
 //! PR #9208) suggests `SAMPLE_TARGET = max(request.limit * 10, 1000)` gives
@@ -34,8 +38,8 @@ use common::types::{DeferredBehavior, PointOffsetType};
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::facets::{FacetParams, FacetValue, FacetValueRef};
 use crate::id_tracker::IdTrackerRead;
-use crate::index::PayloadIndexRead;
 use crate::index::field_index::FacetIndex;
+use crate::index::{BitmapFilterContext, PayloadIndexRead};
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
@@ -103,9 +107,34 @@ where
                 key: request.key.to_string(),
             })?;
 
+        // Materialize the filter once for both phases: phase 1 probes it for
+        // every drawn point, phase 2 for every posting element of every
+        // candidate — paying one evaluation pass up front makes each of those
+        // a cheap bitmap probe.
+        let filter_context = request
+            .filter
+            .as_ref()
+            .map(|filter| {
+                let filter_cardinality =
+                    self.payload_index.estimate_cardinality(filter, hw_counter)?;
+                self.materialized_filter_context(
+                    filter,
+                    &filter_cardinality,
+                    is_stopped,
+                    hw_counter,
+                )
+            })
+            .transpose()?;
+        let filter_context = filter_context.as_ref();
+
         // --- Phase 1: collect candidate values via iterative novelty sampling.
-        let candidates =
-            self.collect_candidate_values(request, &facet_index, is_stopped, hw_counter)?;
+        let candidates = self.collect_candidate_values(
+            request,
+            &facet_index,
+            filter_context,
+            is_stopped,
+            hw_counter,
+        )?;
 
         // --- Phase 2: exact-count each candidate (respecting the filter).
         let mut hits = HashMap::with_capacity(candidates.len());
@@ -114,7 +143,7 @@ where
             let count = self.exact_count_for_value(
                 &request.key,
                 &value,
-                request.filter.as_ref(),
+                filter_context,
                 is_stopped,
                 hw_counter,
             )?;
@@ -131,6 +160,7 @@ where
         &self,
         request: &FacetParams,
         facet_index: &F,
+        filter_context: Option<&BitmapFilterContext>,
         is_stopped: &AtomicBool,
         hw_counter: &HardwareCounterCell,
     ) -> OperationResult<HashSet<FacetValue>> {
@@ -138,7 +168,7 @@ where
         let mut seen: HashSet<FacetValue> = HashSet::with_capacity(sample_target);
 
         // Build a stream of random internal point IDs to draw from.
-        let mut id_stream = self.random_internal_id_stream(request.filter.as_ref(), hw_counter)?;
+        let mut id_stream = self.random_internal_id_stream(filter_context);
 
         let mut batch_buf: Vec<PointOffsetType> = Vec::with_capacity(SAMPLE_BATCH);
         let mut empty_streak: usize = 0;
@@ -194,44 +224,36 @@ where
 
     /// Stream of internal point IDs to sample from. Yields IDs in random
     /// order, filtering out soft-deleted and deferred points (and, if a
-    /// filter is given, points that don't match).
+    /// filter context is given, points that don't match it).
     ///
     /// The `is_stopped` check is handled by the consumer
-    /// (`collect_candidate_values`) on each batch boundary; doing it inside
-    /// the per-element filter here would be redundant.
+    /// (`collect_candidate_values`) on each batch boundary; the per-element
+    /// work here is a bitmap probe, so batches fill quickly even under
+    /// selective filters.
     fn random_internal_id_stream<'a>(
         &'a self,
-        filter: Option<&'a Filter>,
-        hw_counter: &'a HardwareCounterCell,
-    ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + 'a>> {
-        let unfiltered = self
-            .id_tracker
+        filter_context: Option<&'a BitmapFilterContext>,
+    ) -> impl Iterator<Item = PointOffsetType> + 'a {
+        self.id_tracker
             .point_mappings()
             .iter_random_visible()
-            .map(|(_external_id, internal_id)| internal_id);
-
-        match filter {
-            None => Ok(Box::new(unfiltered)),
-            Some(filter) => {
-                let filter_context = self.payload_index.filter_context(filter, hw_counter)?;
-                Ok(Box::new(unfiltered.filter(move |internal_id| {
-                    filter_context.check(*internal_id)
-                })))
-            }
-        }
+            .map(|(_external_id, internal_id)| internal_id)
+            .filter(move |&internal_id| {
+                filter_context.is_none_or(|context| context.check(internal_id))
+            })
     }
 
     /// Phase 2 of the sampling algorithm — exact-count one candidate value.
     ///
-    /// Composes the original user filter (if any) with `field == value` and
-    /// counts the matching points using the payload index's filter
-    /// machinery — same recipe as `LocalShard::exact_facet`, but at segment
-    /// granularity.
+    /// Iterates the points matching `field == value` (a single primary-clause
+    /// posting read) and applies the user filter, when present, as a bitmap
+    /// probe per point — the filter conditions themselves were already
+    /// evaluated once when the [`BitmapFilterContext`] was materialized.
     fn exact_count_for_value(
         &self,
         key: &crate::json_path::JsonPath,
         value: &FacetValue,
-        user_filter: Option<&Filter>,
+        filter_context: Option<&BitmapFilterContext>,
         is_stopped: &AtomicBool,
         hw_counter: &HardwareCounterCell,
     ) -> OperationResult<usize> {
@@ -240,25 +262,24 @@ where
             key.clone(),
             Match::new_value(value_variant),
         )));
-        let merged = Filter::merge_opts(user_filter.cloned(), Some(match_value))
-            .expect("merging Some yields Some");
 
         let cardinality_estimation = self
             .payload_index
-            .estimate_cardinality(&merged, hw_counter)?;
+            .estimate_cardinality(&match_value, hw_counter)?;
 
-        // `iter_filtered_points` with `DeferredBehavior::Exclude` already
-        // filters out deferred and soft-deleted points internally, so we
-        // can simply count the yielded internal IDs.
+        // `iter_filtered_points` with `DeferredBehavior::VisibleOnly` already
+        // filters out deferred and soft-deleted points internally, so beyond
+        // the filter probe we can simply count the yielded internal IDs.
         let count = self
             .payload_index
             .iter_filtered_points(
-                &merged,
+                &match_value,
                 &cardinality_estimation,
                 hw_counter,
                 is_stopped,
-                DeferredBehavior::Exclude,
+                DeferredBehavior::VisibleOnly,
             )?
+            .filter(|&point_id| filter_context.is_none_or(|context| context.check(point_id)))
             .count();
 
         Ok(count)

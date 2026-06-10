@@ -8,8 +8,8 @@ use itertools::Itertools;
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::facets::{FacetParams, FacetValue};
 use crate::id_tracker::IdTrackerRead;
-use crate::index::PayloadIndexRead;
-use crate::index::field_index::FacetIndex;
+use crate::index::field_index::{CardinalityEstimation, FacetIndex};
+use crate::index::{BitmapFilterContext, PayloadIndexRead};
 use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
@@ -99,7 +99,6 @@ where
             .ok_or_else(|| OperationError::MissingMapIndexForFacet {
                 key: request.key.to_string(),
             })?;
-        let context;
 
         // We can't just select top values, because we need to aggregate across segments,
         // which we can't assume to select the same best top.
@@ -144,7 +143,18 @@ where
                 // Go over the values and filter the points (read from facet index).
                 //
                 // This is more similar to a full-scan, but we won't be hashing so many times.
-                context = self.payload_index.filter_context(filter, hw_counter)?;
+                //
+                // Materialize the filter once: every posting element of every
+                // value gets checked against it (points holding several
+                // values are even checked once per value), so paying a single
+                // evaluation pass up front turns each check into a bitmap
+                // probe.
+                let context = self.materialized_filter_context(
+                    filter,
+                    &filter_cardinality,
+                    is_stopped,
+                    hw_counter,
+                )?;
 
                 let max_id = self.deferred_internal_id().unwrap_or(PointOffsetType::MAX);
 
@@ -185,6 +195,37 @@ where
         }
 
         Ok(hits)
+    }
+
+    /// Materialize `filter` into a [`BitmapFilterContext`]: one filtered
+    /// iteration up front (driven by the filter's primary clauses when it has
+    /// any), after which every check is a cheap bitmap probe.
+    ///
+    /// Deferred and soft-deleted points are excluded at construction, so a
+    /// probe directly answers "visible point matching the filter".
+    ///
+    /// Worth it whenever the filter would otherwise be evaluated more than
+    /// once per point: the single evaluation pass here costs no more than the
+    /// first round of those checks.
+    pub(super) fn materialized_filter_context(
+        &self,
+        filter: &Filter,
+        filter_cardinality: &CardinalityEstimation,
+        is_stopped: &AtomicBool,
+        hw_counter: &HardwareCounterCell,
+    ) -> OperationResult<BitmapFilterContext> {
+        let context = self
+            .payload_index
+            .iter_filtered_points(
+                filter,
+                filter_cardinality,
+                hw_counter,
+                is_stopped,
+                DeferredBehavior::VisibleOnly,
+            )?
+            .filter(|&point_id| !self.id_tracker.is_deleted_point(point_id))
+            .collect();
+        Ok(context)
     }
 
     pub fn facet_values(
