@@ -24,11 +24,8 @@ use crate::payload_storage::FilterContext;
 pub struct BitmapFilterContext(RoaringBitmap);
 
 impl BitmapFilterContext {
-    /// Whether `point_id` matches the materialized filter.
-    ///
-    /// Inherent mirror of [`FilterContext::check`], so concrete callers don't
-    /// need the trait in scope.
-    pub fn check(&self, point_id: PointOffsetType) -> bool {
+    /// Whether `point_id` matched the filter.
+    fn check(&self, point_id: PointOffsetType) -> bool {
         self.0.contains(point_id)
     }
 
@@ -42,14 +39,14 @@ impl BitmapFilterContext {
     }
 }
 
-impl FromIterator<PointOffsetType> for BitmapFilterContext {
-    fn from_iter<I: IntoIterator<Item = PointOffsetType>>(iter: I) -> Self {
-        Self(RoaringBitmap::from_iter(iter))
-    }
-}
-
 impl FilterContext for BitmapFilterContext {
     fn check(&self, point_id: PointOffsetType) -> bool {
         BitmapFilterContext::check(self, point_id)
+    }
+}
+
+impl FromIterator<PointOffsetType> for BitmapFilterContext {
+    fn from_iter<I: IntoIterator<Item = PointOffsetType>>(iter: I) -> Self {
+        Self(RoaringBitmap::from_iter(iter))
     }
 }

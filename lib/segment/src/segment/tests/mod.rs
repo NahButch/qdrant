@@ -1405,29 +1405,32 @@ fn create_high_cardinality_segment(dir: &TempDir, n_points: usize) -> Segment {
             .insert("uuid_fld".to_string(), Value::String(uuid_str));
         let colour: Value = ["red", "blue", "green"][i % 3].to_string().into();
         payload.0.insert("colour".to_string(), colour);
+        // 10 evenly-spread buckets: a single `bucket` value matches ~10% of
+        // points — selective enough (< 30%) to drive the sampling post-pass
+        // down the `walk_filter_index` (match-any) branch.
+        let bucket: Value = (i % 10).to_string().into();
+        payload.0.insert("bucket".to_string(), bucket);
         segment
             .set_full_payload(op, point_id, &payload, &hw_counter)
             .unwrap();
         op += 1;
     }
 
-    segment
-        .create_field_index(
-            op,
-            &JsonPath::new("uuid_fld"),
-            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Uuid)),
-            &hw_counter,
-        )
-        .unwrap();
-    op += 1;
-    segment
-        .create_field_index(
-            op,
-            &JsonPath::new("colour"),
-            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
-            &hw_counter,
-        )
-        .unwrap();
+    for (key, schema) in [
+        ("uuid_fld", PayloadSchemaType::Uuid),
+        ("colour", PayloadSchemaType::Keyword),
+        ("bucket", PayloadSchemaType::Keyword),
+    ] {
+        op += 1;
+        segment
+            .create_field_index(
+                op,
+                &JsonPath::new(key),
+                Some(&PayloadFieldSchema::FieldType(schema)),
+                &hw_counter,
+            )
+            .unwrap();
+    }
 
     segment
 }
@@ -1559,6 +1562,63 @@ fn test_sampling_facet_high_cardinality_uuid() {
                 i % 3,
                 0,
                 "found UUID for i={i} under colour!=red filter (expected only i%3!=0)"
+            );
+        } else {
+            panic!("expected Uuid facet value, got {value:?}");
+        }
+    }
+}
+
+/// Exercises the sampling post-pass on its `walk_filter_index` (match-any)
+/// branch: a high-cardinality facet field with a *selective* filter (matching
+/// ~10% of points). The post-pass should visit the filtered points once over a
+/// `match-any(candidates)` filter rather than once per candidate, and still
+/// produce exact counts restricted to matching points.
+#[test]
+fn test_sampling_facet_selective_filter() {
+    init_logger();
+    let hw_counter = HardwareCounterCell::new();
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+
+    let n_points = 5_000;
+    let segment = create_high_cardinality_segment(&dir, n_points);
+
+    // `bucket == "0"` matches the `i % 10 == 0` points (~10% of the segment),
+    // below the 0.3 selectivity threshold, so faceting the high-cardinality
+    // `uuid_fld` takes the sampling → walk-filter-index path.
+    let bucket_filter = Filter::new_must(Condition::Field(FieldCondition::new_match(
+        JsonPath::new("bucket"),
+        Match::new_value(ValueVariants::String("0".to_string())),
+    )));
+    let request = FacetParams {
+        key: JsonPath::new("uuid_fld"),
+        limit: 10,
+        filter: Some(bucket_filter),
+        exact: false,
+    };
+
+    let hits = segment
+        .facet(&request, &AtomicBool::new(false), &hw_counter)
+        .unwrap();
+
+    assert!(
+        !hits.is_empty(),
+        "selective-filter sampling returned no hits"
+    );
+    for (value, count) in &hits {
+        // Each UUID is unique, so the exact count under any filter is 1.
+        assert_eq!(
+            *count, 1,
+            "expected count 1 for unique UUID {value:?} under selective filter, got {count}"
+        );
+        // Every sampled UUID must belong to a `bucket == "0"` point, i.e. its
+        // original index satisfies `i % 10 == 0`.
+        if let FacetValue::Uuid(uuid_int) = value {
+            let i = *uuid_int as u64 as usize;
+            assert_eq!(
+                i % 10,
+                0,
+                "found UUID for i={i} under bucket=0 filter (expected only i%10==0)"
             );
         } else {
             panic!("expected Uuid facet value, got {value:?}");
