@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cmp;
 use std::ops::ControlFlow;
 
 use common::counter::counter_cell::CounterCell;
@@ -175,29 +176,50 @@ impl<'a, V: Blob, S: UniversalRead> GridstoreView<'a, V, S> {
         F: FnMut(PointOffset, V) -> std::result::Result<bool, E>,
         E: From<GridstoreError>,
     {
-        let mut nth = 0;
-        for (point_offset, res) in self.tracker.iter_pointers(from_id, max_id) {
-            let pointer = match res {
-                Ok(Some(p)) => p,
-                Ok(None) => continue,
-                Err(e) => return Err(e.into()),
-            };
+        let to_id = cmp::min(max_id.saturating_add(1), self.tracker.pointer_count());
 
-            if nth == max_iters {
-                return Ok(ControlFlow::Continue(point_offset));
-            }
-            nth += 1;
+        let pointers = self
+            .tracker
+            .get_batch((from_id..to_id).map(|point_offset| (point_offset, point_offset)))?
+            .valid;
 
-            let raw = self.read_from_pages::<Sequential>(pointer)?;
-
-            hw_counter.incr_delta(raw.len());
-
-            let decompressed = self.decompress(raw);
-            let value = V::from_bytes(&decompressed);
-            if !callback(point_offset, value)? {
-                return Ok(ControlFlow::Break(()));
-            }
+        if pointers.is_empty() {
+            return Ok(ControlFlow::Break(()));
         }
-        Ok(ControlFlow::Break(()))
+
+        let mut next_offset = from_id;
+        let mut is_stopped = false;
+
+        let result = self.pages.read_batch_from_pages::<Sequential, _, E>(
+            self.config,
+            pointers.iter().copied().take(max_iters),
+            |point_offset, raw| {
+                hw_counter.incr_delta(raw.len());
+
+                next_offset = cmp::max(point_offset + 1, next_offset);
+
+                let decompressed = self.decompress(raw);
+                let value = V::from_bytes(&decompressed);
+
+                if !callback(point_offset, value)? {
+                    is_stopped = true;
+                    return Err(E::from(GridstoreError::service_error("cancelled")));
+                }
+
+                Ok(())
+            },
+        );
+
+        if is_stopped {
+            return Ok(ControlFlow::Break(()));
+        }
+
+        result?;
+
+        if next_offset <= max_id && pointers.len() > max_iters {
+            Ok(ControlFlow::Continue(next_offset))
+        } else {
+            Ok(ControlFlow::Break(()))
+        }
     }
 }

@@ -411,6 +411,7 @@ impl<S: UniversalRead> Tracker<S> {
                     Some(pointer) => pointers.borrow_mut().valid.push((user_data, pointer)),
                     None => pointers.borrow_mut().empty.push(user_data),
                 }
+
                 return None;
             }
 
@@ -441,17 +442,6 @@ impl<S: UniversalRead> Tracker<S> {
         }
 
         Ok(pointers.into_inner())
-    }
-
-    /// Iterate over the pointers in the tracker
-    /// Starts from the given point offset
-    pub fn iter_pointers(
-        &self,
-        from: PointOffset,
-        max: PointOffset,
-    ) -> impl Iterator<Item = (PointOffset, Result<Option<ValuePointer>>)> + '_ {
-        let to = self.next_pointer_offset.min(max.saturating_add(1));
-        (from..to).map(move |i| (i, self.get(i)))
     }
 
     pub fn has_pointer(&self, point_offset: PointOffset) -> Result<bool> {
