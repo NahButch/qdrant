@@ -154,21 +154,22 @@ where
         let mut probe = match &request.filter {
             None => FilterProbe::Unfiltered,
             Some(filter) => {
-                let cardinality = self.payload_index.estimate_cardinality(filter, hw_counter)?;
+                let cardinality = self
+                    .payload_index
+                    .estimate_cardinality(filter, hw_counter)?;
 
                 // Rejection sampling evaluates the filter once per drawn id.
                 // If phase 1 saturates, that's about `sample_target /
                 // selectivity` draws; with fewer distinct values than the
                 // target it can't saturate and ends up drawing the whole
                 // permutation.
-                let expected_rejection_evals =
-                    if facet_index.unique_values_count() <= sample_target {
-                        available_points
-                    } else {
-                        (sample_target.saturating_mul(available_points)
-                            / cardinality.exp.max(1))
+                let expected_rejection_evals = if facet_index.unique_values_count() <= sample_target
+                {
+                    available_points
+                } else {
+                    (sample_target.saturating_mul(available_points) / cardinality.exp.max(1))
                         .min(available_points)
-                    };
+                };
 
                 let materialization_evals =
                     filter_materialization_evals(&cardinality, available_points);
@@ -231,9 +232,9 @@ where
                     hw_counter,
                 )?)
             }
-            FilterProbe::Unfiltered
-            | FilterProbe::Lazy { .. }
-            | FilterProbe::Materialized(_) => None,
+            FilterProbe::Unfiltered | FilterProbe::Lazy { .. } | FilterProbe::Materialized(_) => {
+                None
+            }
         };
         if let Some(bitmap) = upgraded {
             probe = FilterProbe::Materialized(bitmap);

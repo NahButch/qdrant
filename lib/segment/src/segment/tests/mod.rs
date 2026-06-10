@@ -1697,9 +1697,7 @@ fn test_sampling_facet_skewed_keyword() {
         .facet(&request_filtered, &AtomicBool::new(false), &hw_counter)
         .unwrap();
 
-    let n_red_tail = (n_points * 7 / 10..n_points)
-        .filter(|i| i % 3 == 0)
-        .count();
+    let n_red_tail = (n_points * 7 / 10..n_points).filter(|i| i % 3 == 0).count();
     assert_eq!(
         hits_filtered.len(),
         3 + n_red_tail,

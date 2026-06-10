@@ -1,3 +1,4 @@
+mod bitmap_filter_context;
 pub mod field_index;
 pub mod hnsw_index;
 mod key_encoding;
@@ -11,7 +12,6 @@ pub mod query_optimization;
 pub mod read_only;
 mod sample_estimation;
 pub mod sparse_index;
-mod bitmap_filter_context;
 mod struct_filter_context;
 pub mod struct_payload_index;
 pub mod vector_index_base;

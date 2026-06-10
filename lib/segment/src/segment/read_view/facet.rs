@@ -10,9 +10,8 @@ use crate::data_types::facets::{FacetParams, FacetValue};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::field_index::{CardinalityEstimation, FacetIndex};
 use crate::index::{BitmapFilterContext, PayloadIndexRead};
-use crate::payload_storage::FilterContext;
 use crate::json_path::JsonPath;
-use crate::payload_storage::PayloadStorageRead;
+use crate::payload_storage::{FilterContext, PayloadStorageRead};
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
 use crate::types::Filter;
@@ -179,22 +178,21 @@ where
                 let expected_checks = self.payload_index.indexed_points(&request.key);
                 let materialized;
                 let lazy;
-                let context: &dyn FilterContext = if filter_materialization_evals(
-                    &filter_cardinality,
-                    available_points,
-                ) <= expected_checks
-                {
-                    materialized = self.materialized_filter_context(
-                        filter,
-                        &filter_cardinality,
-                        is_stopped,
-                        hw_counter,
-                    )?;
-                    &materialized
-                } else {
-                    lazy = self.payload_index.filter_context(filter, hw_counter)?;
-                    lazy.as_ref()
-                };
+                let context: &dyn FilterContext =
+                    if filter_materialization_evals(&filter_cardinality, available_points)
+                        <= expected_checks
+                    {
+                        materialized = self.materialized_filter_context(
+                            filter,
+                            &filter_cardinality,
+                            is_stopped,
+                            hw_counter,
+                        )?;
+                        &materialized
+                    } else {
+                        lazy = self.payload_index.filter_context(filter, hw_counter)?;
+                        lazy.as_ref()
+                    };
 
                 let max_id = self.deferred_internal_id().unwrap_or(PointOffsetType::MAX);
 
