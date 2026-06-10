@@ -10,6 +10,7 @@ use crate::data_types::facets::{FacetParams, FacetValue};
 use crate::id_tracker::IdTrackerRead;
 use crate::index::field_index::{CardinalityEstimation, FacetIndex};
 use crate::index::{BitmapFilterContext, PayloadIndexRead};
+use crate::payload_storage::FilterContext;
 use crate::json_path::JsonPath;
 use crate::payload_storage::PayloadStorageRead;
 use crate::segment::read_view::SegmentReadView;
@@ -30,6 +31,29 @@ use crate::types::Filter;
 /// stay on the full-scan path (we'd need to read most of the values anyway,
 /// so iterating once is simpler and avoids the per-candidate post-pass).
 const FACET_FULL_SCAN_FACTOR: usize = 4;
+
+/// Estimated number of full filter-condition evaluations needed to
+/// materialize a filter into a [`BitmapFilterContext`].
+///
+/// With primary clauses, `iter_filtered_points` walks the primary postings
+/// and verifies candidates, so the work is roughly proportional to the
+/// expected match count. Without them it falls back to a full scan, paying
+/// one evaluation per available point.
+///
+/// Compare this against the number of `check` calls the caller is about to
+/// make: each lazy check costs about one full evaluation, while a probe
+/// against the materialized bitmap is nearly free — so materializing pays
+/// off as soon as the expected checks exceed this estimate.
+pub(super) fn filter_materialization_evals(
+    filter_cardinality: &CardinalityEstimation,
+    available_points: usize,
+) -> usize {
+    if filter_cardinality.primary_clauses.is_empty() {
+        available_points
+    } else {
+        filter_cardinality.exp
+    }
+}
 
 impl<'s, TIdT, TPI, TPS, TVD> SegmentReadView<'s, TIdT, TPI, TPS, TVD>
 where
@@ -144,17 +168,33 @@ where
                 //
                 // This is more similar to a full-scan, but we won't be hashing so many times.
                 //
-                // Materialize the filter once: every posting element of every
-                // value gets checked against it (points holding several
-                // values are even checked once per value), so paying a single
-                // evaluation pass up front turns each check into a bitmap
-                // probe.
-                let context = self.materialized_filter_context(
-                    filter,
+                // The loop below checks the filter once per posting element —
+                // at least once per indexed point, and once per value for
+                // points holding several values. When that is more work than
+                // evaluating the filter once per candidate point, materialize
+                // it into a bitmap so each check becomes a probe. The lazy
+                // context stays preferable when the facet field is much
+                // sparser than the filter (few postings to check, expensive
+                // bitmap to build).
+                let expected_checks = self.payload_index.indexed_points(&request.key);
+                let materialized;
+                let lazy;
+                let context: &dyn FilterContext = if filter_materialization_evals(
                     &filter_cardinality,
-                    is_stopped,
-                    hw_counter,
-                )?;
+                    available_points,
+                ) <= expected_checks
+                {
+                    materialized = self.materialized_filter_context(
+                        filter,
+                        &filter_cardinality,
+                        is_stopped,
+                        hw_counter,
+                    )?;
+                    &materialized
+                } else {
+                    lazy = self.payload_index.filter_context(filter, hw_counter)?;
+                    lazy.as_ref()
+                };
 
                 let max_id = self.deferred_internal_id().unwrap_or(PointOffsetType::MAX);
 

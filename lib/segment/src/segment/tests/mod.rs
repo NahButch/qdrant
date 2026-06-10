@@ -1525,6 +1525,208 @@ fn test_sampling_facet_high_cardinality_uuid() {
             panic!("expected Uuid facet value, got {value:?}");
         }
     }
+
+    // -- With filter `colour != "red"` --
+    //
+    // A `must_not` filter has no primary clauses, so its cardinality
+    // estimation forces the lazy (rejection-sampling) filter path rather
+    // than the materialized bitmap. The result properties must be the same.
+    let not_red_filter = Filter::new_must_not(Condition::Field(FieldCondition::new_match(
+        JsonPath::new("colour"),
+        Match::new_value(ValueVariants::String("red".to_string())),
+    )));
+    let request_not_red = FacetParams {
+        key,
+        limit: 10,
+        filter: Some(not_red_filter),
+        exact: false,
+    };
+    let hits_not_red = segment
+        .facet(&request_not_red, &AtomicBool::new(false), &hw_counter)
+        .unwrap();
+    assert!(
+        !hits_not_red.is_empty(),
+        "must_not-filtered sampling returned no hits"
+    );
+    for (value, count) in &hits_not_red {
+        assert_eq!(
+            *count, 1,
+            "expected count 1 for unique UUID {value:?} under must_not filter, got {count}"
+        );
+        if let FacetValue::Uuid(uuid_int) = value {
+            let i = *uuid_int as u64 as usize;
+            assert_ne!(
+                i % 3,
+                0,
+                "found UUID for i={i} under colour!=red filter (expected only i%3!=0)"
+            );
+        } else {
+            panic!("expected Uuid facet value, got {value:?}");
+        }
+    }
+}
+
+/// Build a segment with a skewed single-valued `category` keyword field:
+/// three heavy values covering 70% of the points and a unique-per-point tail,
+/// plus the usual `colour` keyword field for filtering.
+///
+/// Layout for `i in 0..n_points` (with `n = n_points`):
+/// - `i <  40% of n` -> `heavy_0`
+/// - `i <  60% of n` -> `heavy_1`
+/// - `i <  70% of n` -> `heavy_2`
+/// - otherwise      -> `tail_{i}` (unique)
+fn create_skewed_segment(dir: &TempDir, n_points: usize) -> Segment {
+    let hw_counter = HardwareCounterCell::new();
+    let dim = 2;
+
+    let mut segment = build_simple_segment(dir.path(), dim, Distance::Dot).unwrap();
+
+    let default_vector: Vec<_> = (0..dim).map(|i| i as f32 / 10.0).collect();
+    let vectors = NamedVectors::from_ref(DEFAULT_VECTOR_NAME, VectorRef::from(&default_vector));
+
+    let mut op = 0u64;
+    for i in 0..n_points {
+        let point_id = PointIdType::from(i as u64 + 1);
+        segment
+            .insert_new_vectors(point_id, op, &vectors, &hw_counter)
+            .unwrap();
+        op += 1;
+
+        let category = if i < n_points * 2 / 5 {
+            "heavy_0".to_string()
+        } else if i < n_points * 3 / 5 {
+            "heavy_1".to_string()
+        } else if i < n_points * 7 / 10 {
+            "heavy_2".to_string()
+        } else {
+            format!("tail_{i}")
+        };
+        let mut payload = Payload::default();
+        payload
+            .0
+            .insert("category".to_string(), Value::String(category));
+        let colour: Value = ["red", "blue", "green"][i % 3].to_string().into();
+        payload.0.insert("colour".to_string(), colour);
+        segment
+            .set_full_payload(op, point_id, &payload, &hw_counter)
+            .unwrap();
+        op += 1;
+    }
+
+    for key in ["category", "colour"] {
+        segment
+            .create_field_index(
+                op,
+                &JsonPath::new(key),
+                Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Keyword)),
+                &hw_counter,
+            )
+            .unwrap();
+        op += 1;
+    }
+
+    segment
+}
+
+/// Exercises the sampling strategy on a skewed single-valued keyword field —
+/// the regime where phase 2 iterates large candidate postings, i.e. where the
+/// per-phase filter-probe selection matters most.
+///
+/// The fixture is sized so the outcome is deterministic regardless of the
+/// random draw order:
+/// - 903 unique values > `limit * FACET_FULL_SCAN_FACTOR` = 40, so the
+///   sampling strategy engages.
+/// - 903 < sampling target (1000), so phase 1 can't stop early on
+///   saturation; and 3000 points fit in ~94 batches, fewer than the
+///   empty-streak limit (128), so it can't give up early either. Phase 1
+///   therefore always runs the random permutation to exhaustion and must
+///   discover *every* value, and the exact-count post-pass must report exact
+///   counts for all of them — whichever probe variant the cost model picked.
+#[test]
+fn test_sampling_facet_skewed_keyword() {
+    init_logger();
+    let hw_counter = HardwareCounterCell::new();
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+
+    let n_points = 3_000;
+    let segment = create_skewed_segment(&dir, n_points);
+
+    let key = JsonPath::new("category");
+
+    // -- No filter: every value must be found, with exact counts. --
+    let request = FacetParams {
+        key: key.clone(),
+        limit: 10,
+        filter: None,
+        exact: false,
+    };
+    let hits = segment
+        .facet(&request, &AtomicBool::new(false), &hw_counter)
+        .unwrap();
+
+    let n_tail = n_points - n_points * 7 / 10;
+    assert_eq!(
+        hits.len(),
+        3 + n_tail,
+        "phase 1 runs to exhaustion here, so every distinct value must be found"
+    );
+    assert_eq!(hits[&FacetValue::Keyword("heavy_0".to_string())], 1_200);
+    assert_eq!(hits[&FacetValue::Keyword("heavy_1".to_string())], 600);
+    assert_eq!(hits[&FacetValue::Keyword("heavy_2".to_string())], 300);
+    for (value, count) in &hits {
+        if let FacetValue::Keyword(keyword) = value
+            && keyword.starts_with("tail_")
+        {
+            assert_eq!(*count, 1, "tail value {keyword} should have count 1");
+        }
+    }
+
+    // -- With filter `colour = "red"` (i % 3 == 0): heavy counts shrink to
+    // their red third; only red tail values appear. --
+    let red_filter = Filter::new_must(Condition::Field(FieldCondition::new_match(
+        JsonPath::new("colour"),
+        Match::new_value(ValueVariants::String("red".to_string())),
+    )));
+    let request_filtered = FacetParams {
+        key,
+        limit: 10,
+        filter: Some(red_filter),
+        exact: false,
+    };
+    let hits_filtered = segment
+        .facet(&request_filtered, &AtomicBool::new(false), &hw_counter)
+        .unwrap();
+
+    let n_red_tail = (n_points * 7 / 10..n_points)
+        .filter(|i| i % 3 == 0)
+        .count();
+    assert_eq!(
+        hits_filtered.len(),
+        3 + n_red_tail,
+        "every red point's value must be found under the filter"
+    );
+    assert_eq!(
+        hits_filtered[&FacetValue::Keyword("heavy_0".to_string())],
+        400
+    );
+    assert_eq!(
+        hits_filtered[&FacetValue::Keyword("heavy_1".to_string())],
+        200
+    );
+    assert_eq!(
+        hits_filtered[&FacetValue::Keyword("heavy_2".to_string())],
+        100
+    );
+    for (value, count) in &hits_filtered {
+        if let FacetValue::Keyword(keyword) = value
+            && keyword.starts_with("tail_")
+        {
+            assert_eq!(
+                *count, 1,
+                "red tail value {keyword} should have count 1 under filter"
+            );
+        }
+    }
 }
 
 /// Sanity check: when the unique value count is small relative to the

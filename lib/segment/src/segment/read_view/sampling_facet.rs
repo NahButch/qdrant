@@ -5,9 +5,13 @@
 //!
 //! Algorithm (per segment):
 //!
-//! When the request carries a filter, it is materialized once into a
-//! [`BitmapFilterContext`] shared by both phases, so every per-point filter
-//! check below is a bitmap probe instead of a full condition evaluation.
+//! When the request carries a filter, each phase applies it either *lazily*
+//! (full condition evaluation per checked point) or through a
+//! [`BitmapFilterContext`] materialized once and probed per point —
+//! whichever the estimated number of checks says is cheaper (see
+//! [`FilterProbe`]). A lazy choice made for phase 1 is revisited before
+//! phase 2, where the candidates' posting sizes make the remaining workload
+//! measurable.
 //!
 //! 1. **Iterative novelty sampling.** Stream point IDs in random order
 //!    (filtered if a filter is given), look up each point's payload values
@@ -35,12 +39,13 @@ use std::sync::atomic::AtomicBool;
 use common::counter::hardware_counter::HardwareCounterCell;
 use common::types::{DeferredBehavior, PointOffsetType};
 
+use super::facet::filter_materialization_evals;
 use crate::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::data_types::facets::{FacetParams, FacetValue, FacetValueRef};
 use crate::id_tracker::IdTrackerRead;
-use crate::index::field_index::FacetIndex;
+use crate::index::field_index::{CardinalityEstimation, FacetIndex};
 use crate::index::{BitmapFilterContext, PayloadIndexRead};
-use crate::payload_storage::PayloadStorageRead;
+use crate::payload_storage::{FilterContext, PayloadStorageRead};
 use crate::segment::read_view::SegmentReadView;
 use crate::segment::vector_data_read::VectorDataRead;
 use crate::types::{Condition, FieldCondition, Filter, Match, ValueVariants};
@@ -81,6 +86,41 @@ pub(super) fn sample_target_for(limit: usize) -> usize {
     (limit.saturating_mul(SAMPLE_OVERSAMPLE_FACTOR)).max(MIN_SAMPLE_TARGET)
 }
 
+/// How the user filter is applied to individual points along the sampling
+/// path.
+///
+/// The variant is chosen by comparing the expected number of `check` calls
+/// against the cost of materializing the filter
+/// ([`filter_materialization_evals`]): a lazy check costs a full condition
+/// evaluation, a probe against a materialized bitmap is nearly free, but the
+/// bitmap costs one evaluation pass up front.
+enum FilterProbe<'a> {
+    /// The request has no filter; every visible point matches.
+    Unfiltered,
+    /// Evaluate the filter lazily on each check. Preferred while the
+    /// expected number of checks stays below the materialization cost. The
+    /// filter and its cardinality are kept so phase 2 can still upgrade to a
+    /// bitmap once the candidate set makes the remaining workload
+    /// measurable.
+    Lazy {
+        context: Box<dyn FilterContext + 'a>,
+        filter: &'a Filter,
+        cardinality: CardinalityEstimation,
+    },
+    /// The filter was materialized into a bitmap; each check is a probe.
+    Materialized(BitmapFilterContext),
+}
+
+impl FilterProbe<'_> {
+    fn check(&self, point_id: PointOffsetType) -> bool {
+        match self {
+            FilterProbe::Unfiltered => true,
+            FilterProbe::Lazy { context, .. } => context.check(point_id),
+            FilterProbe::Materialized(bitmap) => bitmap.check(point_id),
+        }
+    }
+}
+
 impl<'s, TIdT, TPI, TPS, TVD> SegmentReadView<'s, TIdT, TPI, TPS, TVD>
 where
     TIdT: IdTrackerRead,
@@ -107,46 +147,116 @@ where
                 key: request.key.to_string(),
             })?;
 
-        // Materialize the filter once for both phases: phase 1 probes it for
-        // every drawn point, phase 2 for every posting element of every
-        // candidate — paying one evaluation pass up front makes each of those
-        // a cheap bitmap probe.
-        let filter_context = request
-            .filter
-            .as_ref()
-            .map(|filter| {
-                let filter_cardinality =
-                    self.payload_index.estimate_cardinality(filter, hw_counter)?;
-                self.materialized_filter_context(
-                    filter,
-                    &filter_cardinality,
-                    is_stopped,
-                    hw_counter,
-                )
-            })
-            .transpose()?;
-        let filter_context = filter_context.as_ref();
+        let available_points = self.id_tracker.available_point_count();
+        let sample_target = sample_target_for(request.limit);
+
+        // Decide how phase 1 applies the filter — see [`FilterProbe`].
+        let mut probe = match &request.filter {
+            None => FilterProbe::Unfiltered,
+            Some(filter) => {
+                let cardinality = self.payload_index.estimate_cardinality(filter, hw_counter)?;
+
+                // Rejection sampling evaluates the filter once per drawn id.
+                // If phase 1 saturates, that's about `sample_target /
+                // selectivity` draws; with fewer distinct values than the
+                // target it can't saturate and ends up drawing the whole
+                // permutation.
+                let expected_rejection_evals =
+                    if facet_index.unique_values_count() <= sample_target {
+                        available_points
+                    } else {
+                        (sample_target.saturating_mul(available_points)
+                            / cardinality.exp.max(1))
+                        .min(available_points)
+                    };
+
+                let materialization_evals =
+                    filter_materialization_evals(&cardinality, available_points);
+                if materialization_evals <= expected_rejection_evals {
+                    FilterProbe::Materialized(self.materialized_filter_context(
+                        filter,
+                        &cardinality,
+                        is_stopped,
+                        hw_counter,
+                    )?)
+                } else {
+                    FilterProbe::Lazy {
+                        context: self.payload_index.filter_context(filter, hw_counter)?,
+                        filter,
+                        cardinality,
+                    }
+                }
+            }
+        };
 
         // --- Phase 1: collect candidate values via iterative novelty sampling.
-        let candidates = self.collect_candidate_values(
-            request,
-            &facet_index,
-            filter_context,
-            is_stopped,
-            hw_counter,
-        )?;
+        let candidates =
+            self.collect_candidate_values(request, &facet_index, &probe, is_stopped, hw_counter)?;
 
         // --- Phase 2: exact-count each candidate (respecting the filter).
-        let mut hits = HashMap::with_capacity(candidates.len());
+        //
+        // Prepare the per-candidate match filters and their cardinalities
+        // first: counting iterates each candidate's posting, so their summed
+        // size is phase 2's check budget — measurable only now, and the basis
+        // for revisiting a lazy phase-1 probe choice (mass-biased sampling on
+        // skewed fields surfaces candidates with huge postings, where probing
+        // lazily would re-evaluate the filter millions of times).
+        let mut total_candidate_points: usize = 0;
+        let mut prepared = Vec::with_capacity(candidates.len());
         for value in candidates {
+            let value_variant: ValueVariants = value.clone().into();
+            let match_filter = Filter::new_must(Condition::Field(FieldCondition::new_match(
+                request.key.clone(),
+                Match::new_value(value_variant),
+            )));
+            let cardinality = self
+                .payload_index
+                .estimate_cardinality(&match_filter, hw_counter)?;
+            total_candidate_points = total_candidate_points.saturating_add(cardinality.exp);
+            prepared.push((value, match_filter, cardinality));
+        }
+
+        let upgraded = match &probe {
+            FilterProbe::Lazy {
+                filter,
+                cardinality,
+                ..
+            } if filter_materialization_evals(cardinality, available_points)
+                <= total_candidate_points =>
+            {
+                Some(self.materialized_filter_context(
+                    filter,
+                    cardinality,
+                    is_stopped,
+                    hw_counter,
+                )?)
+            }
+            FilterProbe::Unfiltered
+            | FilterProbe::Lazy { .. }
+            | FilterProbe::Materialized(_) => None,
+        };
+        if let Some(bitmap) = upgraded {
+            probe = FilterProbe::Materialized(bitmap);
+        }
+
+        let mut hits = HashMap::with_capacity(prepared.len());
+        for (value, match_filter, cardinality) in prepared {
             check_process_stopped(is_stopped)?;
-            let count = self.exact_count_for_value(
-                &request.key,
-                &value,
-                filter_context,
-                is_stopped,
-                hw_counter,
-            )?;
+            // `iter_filtered_points` with `DeferredBehavior::VisibleOnly`
+            // already filters out deferred and soft-deleted points
+            // internally, so beyond the filter probe we can simply count the
+            // yielded internal IDs.
+            let count = self
+                .payload_index
+                .iter_filtered_points(
+                    &match_filter,
+                    &cardinality,
+                    hw_counter,
+                    is_stopped,
+                    DeferredBehavior::VisibleOnly,
+                )?
+                .filter(|&point_id| probe.check(point_id))
+                .count();
             if count > 0 {
                 hits.insert(value, count);
             }
@@ -160,7 +270,7 @@ where
         &self,
         request: &FacetParams,
         facet_index: &F,
-        filter_context: Option<&BitmapFilterContext>,
+        probe: &FilterProbe<'_>,
         is_stopped: &AtomicBool,
         hw_counter: &HardwareCounterCell,
     ) -> OperationResult<HashSet<FacetValue>> {
@@ -168,7 +278,7 @@ where
         let mut seen: HashSet<FacetValue> = HashSet::with_capacity(sample_target);
 
         // Build a stream of random internal point IDs to draw from.
-        let mut id_stream = self.random_internal_id_stream(filter_context);
+        let mut id_stream = self.random_internal_id_stream(probe);
 
         let mut batch_buf: Vec<PointOffsetType> = Vec::with_capacity(SAMPLE_BATCH);
         let mut empty_streak: usize = 0;
@@ -224,64 +334,19 @@ where
 
     /// Stream of internal point IDs to sample from. Yields IDs in random
     /// order, filtering out soft-deleted and deferred points (and, if a
-    /// filter context is given, points that don't match it).
+    /// filter is given, points that don't match it — via the probe the
+    /// phase-1 cost decision selected).
     ///
     /// The `is_stopped` check is handled by the consumer
-    /// (`collect_candidate_values`) on each batch boundary; the per-element
-    /// work here is a bitmap probe, so batches fill quickly even under
-    /// selective filters.
+    /// (`collect_candidate_values`) on each batch boundary.
     fn random_internal_id_stream<'a>(
         &'a self,
-        filter_context: Option<&'a BitmapFilterContext>,
+        probe: &'a FilterProbe<'_>,
     ) -> impl Iterator<Item = PointOffsetType> + 'a {
         self.id_tracker
             .point_mappings()
             .iter_random_visible()
             .map(|(_external_id, internal_id)| internal_id)
-            .filter(move |&internal_id| {
-                filter_context.is_none_or(|context| context.check(internal_id))
-            })
-    }
-
-    /// Phase 2 of the sampling algorithm — exact-count one candidate value.
-    ///
-    /// Iterates the points matching `field == value` (a single primary-clause
-    /// posting read) and applies the user filter, when present, as a bitmap
-    /// probe per point — the filter conditions themselves were already
-    /// evaluated once when the [`BitmapFilterContext`] was materialized.
-    fn exact_count_for_value(
-        &self,
-        key: &crate::json_path::JsonPath,
-        value: &FacetValue,
-        filter_context: Option<&BitmapFilterContext>,
-        is_stopped: &AtomicBool,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<usize> {
-        let value_variant: ValueVariants = value.clone().into();
-        let match_value = Filter::new_must(Condition::Field(FieldCondition::new_match(
-            key.clone(),
-            Match::new_value(value_variant),
-        )));
-
-        let cardinality_estimation = self
-            .payload_index
-            .estimate_cardinality(&match_value, hw_counter)?;
-
-        // `iter_filtered_points` with `DeferredBehavior::VisibleOnly` already
-        // filters out deferred and soft-deleted points internally, so beyond
-        // the filter probe we can simply count the yielded internal IDs.
-        let count = self
-            .payload_index
-            .iter_filtered_points(
-                &match_value,
-                &cardinality_estimation,
-                hw_counter,
-                is_stopped,
-                DeferredBehavior::VisibleOnly,
-            )?
-            .filter(|&point_id| filter_context.is_none_or(|context| context.check(point_id)))
-            .count();
-
-        Ok(count)
+            .filter(move |&internal_id| probe.check(internal_id))
     }
 }
