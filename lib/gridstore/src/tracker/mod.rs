@@ -1,3 +1,5 @@
+mod iter;
+
 #[cfg(test)]
 mod test;
 
@@ -13,6 +15,7 @@ use common::universal_io::{
 };
 use smallvec::SmallVec;
 
+pub use self::iter::{IterBatch, IterBatchItem};
 use crate::Result;
 use crate::error::GridstoreError;
 
