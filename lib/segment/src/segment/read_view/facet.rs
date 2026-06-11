@@ -218,7 +218,7 @@ where
     ) -> OperationResult<HashMap<FacetValue, usize>> {
         let Some(filter) = &request.filter else {
             // No filter: count how many visible points each value has.
-            return self.get_facet_counts(facet_index, None);
+            return self.get_facet_counts(facet_index, None, hw_counter);
         };
 
         let cardinality = self
@@ -266,7 +266,7 @@ where
                 hw_counter,
             )?;
 
-            return self.get_facet_counts(facet_index, Some(candidates));
+            return self.get_facet_counts(facet_index, Some(candidates), hw_counter);
         };
 
         let probe = FilterProbe::Lazy {
@@ -371,19 +371,9 @@ where
         let mut hits = HashMap::new();
 
         let max_id = self.deferred_internal_id().unwrap_or(PointOffsetType::MAX);
-        // todo(perf): pass candidates list to for_each_value_map and for_each_count_per_value
-        facet_index.for_each_value_map(hw_counter, |value, iter| {
-            check_process_stopped(is_stopped)?;
 
-            let value = value.to_owned();
-            if candidates
-                .as_ref()
-                .is_some_and(|candidates| !candidates.contains(&value))
-            {
-                // skip non-candidate
-                return Ok(());
-            }
-
+        // Count a value's posting points that are visible and pass the probe.
+        let count_matching = |iter: &mut dyn Iterator<Item = PointOffsetType>| -> usize {
             #[cfg(debug_assertions)]
             let iter = {
                 let mut prev_id = None;
@@ -394,17 +384,36 @@ where
                 })
             };
 
-            let count = iter
-                .dedup()
+            iter.dedup()
                 .take_while(|&point_id| point_id < max_id)
                 .filter(|&point_id| probe.check(point_id))
-                .count();
+                .count()
+        };
 
-            if count > 0 {
-                hits.insert(value.to_owned(), count);
+        match candidates {
+            // Sampling: visit only the candidate values' postings.
+            Some(candidates) => {
+                facet_index.for_values_map(candidates.into_iter(), hw_counter, |value, iter| {
+                    check_process_stopped(is_stopped)?;
+                    let count = count_matching(iter);
+                    if count > 0 {
+                        hits.insert(value, count);
+                    }
+                    Ok(())
+                })?;
             }
-            Ok(())
-        })?;
+            // Full scan: visit every value's posting.
+            None => {
+                facet_index.for_each_value_map(hw_counter, |value, iter| {
+                    check_process_stopped(is_stopped)?;
+                    let count = count_matching(iter);
+                    if count > 0 {
+                        hits.insert(value.to_owned(), count);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
 
         Ok(hits)
     }
@@ -413,20 +422,35 @@ where
         &self,
         facet_index: &impl FacetIndex,
         candidates: Option<HashSet<FacetValue>>,
+        hw_counter: &HardwareCounterCell,
     ) -> Result<HashMap<FacetValue, usize>, OperationError> {
         let mut hits = HashMap::new();
-        // todo: accept candidates into for_each_count_per_value
-        facet_index.for_each_count_per_value(self.deferred_internal_id(), |hit| {
-            let value = hit.value.to_owned();
-            if hit.count > 0
-                && candidates
-                    .as_ref()
-                    .is_none_or(|candidates| candidates.contains(&value))
-            {
-                hits.insert(value, hit.count);
+        let deferred_internal_id = self.deferred_internal_id();
+        match candidates {
+            // Sampling: count only the candidate values, looking each up directly.
+            Some(candidates) => {
+                facet_index.for_counts_per_value(
+                    candidates.into_iter(),
+                    deferred_internal_id,
+                    hw_counter,
+                    |hit| {
+                        if hit.count > 0 {
+                            hits.insert(hit.value, hit.count);
+                        }
+                        Ok(())
+                    },
+                )?;
             }
-            Ok(())
-        })?;
+            // No sampling: count every value in the index.
+            None => {
+                facet_index.for_each_count_per_value(deferred_internal_id, |hit| {
+                    if hit.count > 0 {
+                        hits.insert(hit.value.to_owned(), hit.count);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         Ok(hits)
     }
 
