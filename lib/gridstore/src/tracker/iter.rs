@@ -94,13 +94,9 @@ where
 
         let result = self.pipeline.wait_bytemuck::<OptionalPointer>();
 
-        let pointer = match result {
-            Ok(pointer) => pointer,
+        let (user_data, pointer) = match result {
+            Ok(pointer) => pointer?,
             Err(err) => return Some(Err(err.into())),
-        };
-
-        let Some((user_data, pointer)) = pointer else {
-            return None;
         };
 
         let &[pointer] = pointer.as_ref() else {
