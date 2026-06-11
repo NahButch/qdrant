@@ -11,7 +11,7 @@ use common::generic_consts::Random;
 use common::mmap::{Advice, AdviceSetting, create_and_ensure_length};
 use common::universal_io::{
     OpenOptions, Populate, ReadRange, UniversalIoError, UniversalRead, UniversalReadFs,
-    UniversalWrite,
+    UniversalWrite, UserData,
 };
 use smallvec::SmallVec;
 
@@ -448,6 +448,14 @@ impl<S: UniversalRead> Tracker<S> {
         }
 
         Ok(pointers.into_inner())
+    }
+
+    pub fn iter_batch<U, I>(&self, point_offsets: I) -> Result<IterBatch<'_, U, I, S>>
+    where
+        U: UserData,
+        I: Iterator<Item = (U, PointOffset)>,
+    {
+        IterBatch::new(point_offsets, &self.storage, &self.pending_updates)
     }
 
     pub fn has_pointer(&self, point_offset: PointOffset) -> Result<bool> {
