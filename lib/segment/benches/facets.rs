@@ -26,7 +26,7 @@ use segment::types::{
 use tempfile::Builder;
 use uuid::Uuid;
 
-const NUM_POINTS: usize = 10_000_000;
+const NUM_POINTS: usize = 1_000_000;
 const SEED: u64 = 42;
 
 /// Version checks only skip operations strictly older than the stored version,
