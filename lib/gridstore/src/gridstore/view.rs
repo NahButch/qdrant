@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::cmp;
 use std::ops::ControlFlow;
 
@@ -14,7 +15,7 @@ use crate::blob::Blob;
 use crate::config::{Compression, StorageConfig};
 use crate::error::GridstoreError;
 use crate::pages::Pages;
-use crate::tracker::{PointOffset, Tracker, ValuePointer, ValuePointersBatch};
+use crate::tracker::{IterBatchItem, PointOffset, Tracker, ValuePointer, ValuePointersBatch};
 
 #[inline]
 pub(super) fn compress_lz4(value: &[u8]) -> Vec<u8> {
@@ -177,47 +178,58 @@ impl<'a, V: Blob, S: UniversalRead> GridstoreView<'a, V, S> {
         E: From<GridstoreError>,
     {
         let to_id = cmp::min(max_id.saturating_add(1), self.tracker.pointer_count());
+        let point_offsets = (from_id..to_id).map(|point_offset| (point_offset, point_offset));
+
+        let tracker_result = RefCell::new(Ok(()));
+        let is_stopped = Cell::new(false);
 
         let pointers = self
             .tracker
-            .get_batch((from_id..to_id).map(|point_offset| (point_offset, point_offset)))?
-            .valid;
+            .iter_batch(point_offsets)?
+            .filter_map(|result| {
+                let (point_offset, pointer) = match result {
+                    Ok(pointer) => pointer,
+                    Err(err) => {
+                        let _ = tracker_result.replace(Err(E::from(err)));
+                        return None;
+                    }
+                };
 
-        if pointers.is_empty() {
-            return Ok(ControlFlow::Break(()));
-        }
+                let IterBatchItem::Valid(pointer) = pointer else {
+                    return None;
+                };
 
-        let mut next_offset = from_id;
-        let mut is_stopped = false;
+                Some((point_offset, pointer))
+            })
+            .take_while(|_| tracker_result.borrow().is_ok() && !is_stopped.get());
 
         let result = self.pages.read_batch_from_pages::<Sequential, _, E>(
             self.config,
-            pointers.iter().copied().take(max_iters),
+            pointers.take(max_iters + 1),
             |point_offset, raw| {
                 hw_counter.incr_delta(raw.len());
-
-                next_offset = cmp::max(point_offset + 1, next_offset);
 
                 let decompressed = self.decompress(raw);
                 let value = V::from_bytes(&decompressed);
 
                 if !callback(point_offset, value)? {
-                    is_stopped = true;
-                    return Err(E::from(GridstoreError::service_error("cancelled")));
+                    is_stopped.set(true);
                 }
 
                 Ok(())
             },
         );
 
-        if is_stopped {
+        tracker_result.into_inner()?;
+
+        if is_stopped.into_inner() {
             return Ok(ControlFlow::Break(()));
         }
 
         result?;
 
-        if next_offset <= max_id && pointers.len() > max_iters {
-            Ok(ControlFlow::Continue(next_offset))
+        if to_id < self.tracker.pointer_count() {
+            Ok(ControlFlow::Continue(to_id))
         } else {
             Ok(ControlFlow::Break(()))
         }
