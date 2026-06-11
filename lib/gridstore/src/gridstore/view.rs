@@ -124,15 +124,33 @@ impl<'a, V: Blob, S: UniversalRead> GridstoreView<'a, V, S> {
         let point_offsets = point_offsets
             .map(|(user_data, point_offset)| ((user_data, point_offset), point_offset));
 
-        let ValuePointersBatch {
-            valid,
-            empty,
-            out_of_range,
-        } = self.tracker.get_batch(point_offsets)?;
+        let tracker_result = RefCell::new(Ok(()));
+        let mut invalid_pointers = Vec::new();
+
+        let pointers = self
+            .tracker
+            .iter_batch(point_offsets)?
+            .filter_map(|result| {
+                let (meta, pointer) = match result {
+                    Ok(pointer) => pointer,
+                    Err(err) => {
+                        let _ = tracker_result.replace(Err(E::from(err)));
+                        return None;
+                    }
+                };
+
+                let IterBatchItem::Valid(pointer) = pointer else {
+                    invalid_pointers.push(meta);
+                    return None;
+                };
+
+                Some((meta, pointer))
+            })
+            .take_while(|_| tracker_result.borrow().is_ok());
 
         self.pages.read_batch_from_pages::<P, _, _>(
             self.config,
-            valid.into_iter(),
+            pointers,
             |(user_data, point_offset), bytes| {
                 hw_counter_cell.incr_delta(bytes.len());
 
@@ -142,7 +160,7 @@ impl<'a, V: Blob, S: UniversalRead> GridstoreView<'a, V, S> {
             },
         )?;
 
-        for (user_data, point_offset) in empty.into_iter().chain(out_of_range) {
+        for (user_data, point_offset) in invalid_pointers {
             callback(user_data, point_offset, None)?;
         }
 
@@ -201,11 +219,12 @@ impl<'a, V: Blob, S: UniversalRead> GridstoreView<'a, V, S> {
 
                 Some((point_offset, pointer))
             })
-            .take_while(|_| tracker_result.borrow().is_ok() && !is_stopped.get());
+            .take_while(|_| tracker_result.borrow().is_ok() && !is_stopped.get())
+            .take(max_iters);
 
         let result = self.pages.read_batch_from_pages::<Sequential, _, E>(
             self.config,
-            pointers.take(max_iters + 1),
+            pointers,
             |point_offset, raw| {
                 hw_counter.incr_delta(raw.len());
 
