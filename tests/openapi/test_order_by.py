@@ -293,7 +293,10 @@ def test_order_by_pagination_with_filters(collection_name, key, direction):
         paginate_whole_collection(collection_name, key, direction, must)
 
 
-def test_multi_values_appear_multiple_times(collection_name):
+def test_multi_values_appear_once(collection_name):
+    # Each point appears only once — at its best qualifying value — even when
+    # the order-by field holds multiple values, so duplicate records don't
+    # consume the limit. See <https://github.com/qdrant/qdrant/issues/9192>.
     limit = total_points * 2
 
     response = request_with_validation(
@@ -308,7 +311,7 @@ def test_multi_values_appear_multiple_times(collection_name):
     assert response.ok, response.json()
 
     points = response.json()["result"]["points"]
-    assert len(points) == limit
+    assert len(points) == total_points
 
     freqs = {}
     for point in points:
@@ -318,7 +321,7 @@ def test_multi_values_appear_multiple_times(collection_name):
         else:
             freqs[id_] = 1
 
-    assert all([count == 2 for count in freqs.values()])
+    assert all([count == 1 for count in freqs.values()])
 
 
 def test_cannot_use_offset_with_order_by(collection_name):

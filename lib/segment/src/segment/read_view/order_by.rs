@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use common::counter::hardware_counter::HardwareCounterCell;
 use common::iterator_ext::IteratorExt;
 use common::types::{DeferredBehavior, PointOffsetType};
-use itertools::Either;
+use itertools::{Either, Itertools as _};
 
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::data_types::order_by::{Direction, OrderBy, OrderValue};
@@ -55,16 +55,22 @@ where
                 is_stopped,
                 deferred_behavior,
             )?
-            .flat_map(|internal_id| {
-                // Repeat a point for as many values as it has.
-                numeric_index
+            .filter_map(|internal_id| {
+                // Order a point by its best qualifying value. Emitting one
+                // entry per value would return duplicate records for
+                // multi-valued fields (#9192).
+                let mut qualifying_values = numeric_index
                     .get_ordering_values(internal_id)
-                    // But only those which start from `start_from`.
+                    // Only consider values which start from `start_from`.
                     .filter(|value| match order_by.direction() {
                         Direction::Asc => value >= &start_from,
                         Direction::Desc => value <= &start_from,
-                    })
-                    .map(move |ordering_value| (ordering_value, internal_id))
+                    });
+                let best_value = match order_by.direction() {
+                    Direction::Asc => qualifying_values.min(),
+                    Direction::Desc => qualifying_values.max(),
+                };
+                best_value.map(|ordering_value| (ordering_value, internal_id))
             })
             .filter_map(|(value, internal_id)| {
                 self.id_tracker
@@ -141,6 +147,10 @@ where
                     .external_id(internal_id)
                     .map(|external_id| (value, external_id))
             })
+            // A multi-valued field repeats a point once per value in the
+            // range stream. The stream is ordered by value, so keeping the
+            // first occurrence orders the point by its best value (#9192).
+            .unique_by(|&(_, external_id)| external_id)
             .take(limit.unwrap_or(usize::MAX))
             .collect();
         Ok(reads)

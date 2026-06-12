@@ -24,7 +24,7 @@ use crate::common::operation_error::OperationError::PointIdError;
 use crate::common::{check_named_vectors, check_vector, check_vector_name};
 use crate::data_types::facets::{FacetParams, FacetValue};
 use crate::data_types::named_vectors::NamedVectors;
-use crate::data_types::order_by::OrderBy;
+use crate::data_types::order_by::{Direction, OrderBy};
 use crate::data_types::query_context::QueryContext;
 use crate::data_types::vectors::{
     DEFAULT_VECTOR_NAME, QueryVector, VectorInternal, VectorRef, only_default_vector,
@@ -1710,4 +1710,167 @@ fn test_flush_survives_concurrent_field_index_drop() {
     // at version 3. A cancelled (aborted) flush would have left the persisted
     // version at 0.
     assert_eq!(segment.persistent_version(), 3);
+}
+
+/// `read_ordered_filtered` must return each point at most once — ordered by
+/// its best qualifying value — even when the order-by payload field holds
+/// multiple numeric values for a point. Covers both the value-stream and the
+/// pre-filtered (index-ordered) code paths.
+///
+/// Regression test for <https://github.com/qdrant/qdrant/issues/9192>.
+#[test]
+fn test_read_ordered_filtered_multivalue_no_duplicates() {
+    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
+    let mut segment = build_simple_segment(dir.path(), 2, Distance::Dot).unwrap();
+    let hw_counter = HardwareCounterCell::new();
+    let is_stopped = AtomicBool::new(false);
+
+    for (op_num, (id, vector, price)) in [
+        (1, [1.0, 0.0], serde_json::json!([1.0, 3.0])),
+        (2, [0.0, 1.0], serde_json::json!(2.0)),
+        (3, [1.0, 1.0], serde_json::json!(4.0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        segment
+            .upsert_point(
+                op_num as u64,
+                id.into(),
+                only_default_vector(&vector),
+                &hw_counter,
+            )
+            .unwrap();
+        let mut payload = Payload::default();
+        payload.0.insert("price".to_string(), price);
+        segment
+            .set_full_payload(op_num as u64, id.into(), &payload, &hw_counter)
+            .unwrap();
+    }
+
+    segment
+        .create_field_index(
+            4,
+            &JsonPath::new("price"),
+            Some(&PayloadFieldSchema::FieldType(PayloadSchemaType::Float)),
+            &hw_counter,
+        )
+        .unwrap();
+
+    let order_asc = OrderBy {
+        key: JsonPath::new("price"),
+        direction: Some(Direction::Asc),
+        start_from: None,
+    };
+    let order_desc = OrderBy {
+        key: JsonPath::new("price"),
+        direction: Some(Direction::Desc),
+        start_from: None,
+    };
+    let match_all = Filter::new_must(Condition::HasId(HasIdCondition {
+        has_id: MaybeArc::NoArc(AHashSet::from_iter([
+            ExtendedPointId::NumId(1),
+            ExtendedPointId::NumId(2),
+            ExtendedPointId::NumId(3),
+        ])),
+    }));
+
+    let ids = |reads: &[(crate::data_types::order_by::OrderValue, PointIdType)]| {
+        reads.iter().map(|&(_, id)| id).collect::<Vec<_>>()
+    };
+
+    // Value-stream path: point 1 must appear once, at its smallest value.
+    let reads = segment
+        .with_view(|view| {
+            view.filtered_read_by_value_stream(
+                &order_asc,
+                Some(10),
+                None,
+                &is_stopped,
+                &hw_counter,
+                DeferredBehavior::VisibleOnly,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        ids(&reads),
+        vec![1.into(), 2.into(), 3.into()],
+        "asc stream read returned duplicates or wrong order: {reads:?}"
+    );
+
+    // Descending: point 1 must appear once, at its largest value (3.0).
+    let reads = segment
+        .with_view(|view| {
+            view.filtered_read_by_value_stream(
+                &order_desc,
+                Some(10),
+                None,
+                &is_stopped,
+                &hw_counter,
+                DeferredBehavior::VisibleOnly,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        ids(&reads),
+        vec![3.into(), 1.into(), 2.into()],
+        "desc stream read returned duplicates or wrong order: {reads:?}"
+    );
+
+    // Duplicates must not consume the limit: with limit 3 all three points
+    // are returned, not point 1 twice plus point 2.
+    let reads = segment
+        .with_view(|view| {
+            view.filtered_read_by_value_stream(
+                &order_asc,
+                Some(3),
+                None,
+                &is_stopped,
+                &hw_counter,
+                DeferredBehavior::VisibleOnly,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        ids(&reads),
+        vec![1.into(), 2.into(), 3.into()],
+        "limited stream read under-filled the page: {reads:?}"
+    );
+
+    // Pre-filtered (index-ordered) path.
+    let reads = segment
+        .with_view(|view| {
+            view.filtered_read_by_index_ordered(
+                &order_asc,
+                Some(10),
+                &match_all,
+                &is_stopped,
+                &hw_counter,
+                DeferredBehavior::VisibleOnly,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        ids(&reads),
+        vec![1.into(), 2.into(), 3.into()],
+        "asc index-ordered read returned duplicates or wrong order: {reads:?}"
+    );
+
+    let reads = segment
+        .with_view(|view| {
+            view.filtered_read_by_index_ordered(
+                &order_desc,
+                Some(10),
+                &match_all,
+                &is_stopped,
+                &hw_counter,
+                DeferredBehavior::VisibleOnly,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        ids(&reads),
+        vec![3.into(), 1.into(), 2.into()],
+        "desc index-ordered read returned duplicates or wrong order: {reads:?}"
+    );
 }

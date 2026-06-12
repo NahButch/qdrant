@@ -305,7 +305,10 @@ impl LocalShard {
                     Direction::Asc => a <= b,
                     Direction::Desc => a >= b,
                 })
-                .dedup()
+                // Keep only the first (best-ordered) occurrence of each point.
+                // The same point can appear under multiple order values when
+                // the payload field is multi-valued (#9192).
+                .unique_by(|&(_, point_id)| point_id)
                 .take(limit)
                 .unzip()
             })?;
